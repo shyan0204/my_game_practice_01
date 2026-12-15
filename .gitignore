@@ -1,0 +1,6 @@
+opencode.jsonc
+*.exe
+*.o
+*.rec
+.env
+.vscode/
