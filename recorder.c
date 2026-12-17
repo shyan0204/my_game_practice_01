@@ -1,6 +1,10 @@
 /* recorder.c - 錄製、重播、存檔（組員 B） */
 #include <stdio.h>
 #include <limits.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <ctype.h>
+#include <string.h>
 #include <windows.h>
 #include "app.h"
 
@@ -157,8 +161,79 @@ void recorder_save(void)
     fflush(stdout);
 }
 
+/* 讀取一行中的整數；使用 strtol 檢查溢位，避免壞檔中的超大數字。 */
+static int read_record_line(FILE *file, int *values, int count)
+{
+    char line[256], *cursor, *end;
+    int i;
+
+    if (fgets(line, sizeof line, file) == NULL) return 0;
+    if (strchr(line, '\n') == NULL && !feof(file)) return 0;
+    cursor = line;
+    for (i = 0; i < count; i++) {
+        long value;
+
+        while (isspace((unsigned char)*cursor)) cursor++;
+        errno = 0;
+        value = strtol(cursor, &end, 10);
+        if (end == cursor || errno == ERANGE || value < INT_MIN || value > INT_MAX)
+            return 0;
+        if (*end != '\0' && !isspace((unsigned char)*end)) return 0;
+        values[i] = (int)value;
+        cursor = end;
+    }
+    while (isspace((unsigned char)*cursor)) cursor++;
+    return *cursor == '\0';
+}
+
 void recorder_load(void)
 {
-    /* TODO(組員 B) 4：用 fscanf 讀回來，記得檢查筆數不能超過陣列大小 */
-    printf("讀檔功能製作中\n");
+    FILE *file;
+    ClickEvent loaded[MAX_EVENTS];
+    int count, i, ch;
+
+    file = fopen("macro.rec", "r");
+    if (file == NULL) {
+        perror("無法開啟 macro.rec 讀檔");
+        return;
+    }
+
+    /* 全部讀到暫存陣列，失敗時保留原本的紀錄。 */
+    if (!read_record_line(file, &count, 1) || count < 0 || count > MAX_EVENTS)
+        goto invalid_file;
+
+    for (i = 0; i < count; i++) {
+        int fields[4];
+
+        if (!read_record_line(file, fields, 4)) goto invalid_file;
+        if (fields[2] != BUTTON_LEFT && fields[2] != BUTTON_RIGHT)
+            goto invalid_file;
+        if (fields[3] < 0) goto invalid_file;
+
+        loaded[i].x = fields[0];
+        loaded[i].y = fields[1];
+        loaded[i].button = fields[2];
+        loaded[i].delay_ms = fields[3];
+    }
+
+    /* 宣告筆數以外只允許空白，避免忽略多出的資料。 */
+    while ((ch = fgetc(file)) != EOF) {
+        if (!isspace((unsigned char)ch)) goto invalid_file;
+    }
+    if (ferror(file)) goto invalid_file;
+    if (fclose(file) != 0) {
+        printf("關閉讀取檔案失敗，保留原有紀錄。\n");
+        return;
+    }
+
+    for (i = 0; i < count; i++) events[i] = loaded[i];
+    event_count = count;
+    printf("已從 macro.rec 載入 %d 筆點擊。\n", event_count);
+    fflush(stdout);
+    return;
+
+invalid_file:
+    fclose(file);
+    printf("macro.rec 格式錯誤或讀取失敗，保留原有紀錄。\n");
+    fflush(stdout);
 }
