@@ -78,9 +78,47 @@ finished:
 
 void recorder_play(void)
 {
-    /* TODO(組員 B) 2：用 SetCursorPos 移動滑鼠，再呼叫 click_once，
-       等待時用 wait_ms，這樣按 F8 才能緊急停止 */
-    printf("重播功能製作中\n");
+    int i, seconds;
+    int done = 0;
+
+    if (event_count == 0) {
+        printf("目前沒有點擊紀錄，請先錄製。\n");
+        return;
+    }
+
+    /* 同步按鍵狀態，後續由 wait_ms 偵測新按下的停止鍵。 */
+    key_pressed(VK_F6);
+    key_pressed(VK_F8);
+    printf("準備重播 %d 筆點擊，請切換到目標視窗。F6 或 F8 可停止。\n",
+           event_count);
+
+    /* 倒數也使用可中斷的等待，不能直接 Sleep(3000)。 */
+    for (seconds = 3; seconds > 0; seconds--) {
+        printf("%d 秒……\n", seconds);
+        fflush(stdout);
+        if (wait_ms(1000)) goto stopped;
+    }
+
+    for (i = 0; i < event_count; i++) {
+        /* 先還原時間差，再移動到錄製位置並點擊。 */
+        if (wait_ms(events[i].delay_ms)) goto stopped;
+        if (!SetCursorPos(events[i].x, events[i].y)) {
+            printf("無法移動滑鼠，已停止重播，共執行 %d 筆。\n", done);
+            fflush(stdout);
+            return;
+        }
+        if (key_pressed(VK_F6) || key_pressed(VK_F8)) goto stopped;
+        click_once(events[i].button);
+        done++;
+    }
+
+    printf("重播完成，共執行 %d 筆點擊。\n", done);
+    fflush(stdout);
+    return;
+
+stopped:
+    printf("已中止重播，共執行 %d / %d 筆點擊。\n", done, event_count);
+    fflush(stdout);
 }
 
 void recorder_save(void)
