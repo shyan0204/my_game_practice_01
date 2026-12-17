@@ -123,8 +123,38 @@ stopped:
 
 void recorder_save(void)
 {
-    /* TODO(組員 B) 3：用 fopen、fprintf 寫進 macro.rec */
-    printf("存檔功能製作中\n");
+    FILE *file;
+    int i;
+    int write_failed = 0;
+
+    /* 沒有紀錄時不開檔，避免清空先前已存好的 macro.rec。 */
+    if (event_count == 0) {
+        printf("目前沒有點擊紀錄，請先錄製再存檔。\n");
+        return;
+    }
+
+    file = fopen("macro.rec", "w");
+    if (file == NULL) {
+        perror("無法開啟 macro.rec 存檔");
+        return;
+    }
+
+    /* 第一行是筆數，後面每行依序為 x、y、按鍵、時間差（毫秒）。 */
+    if (fprintf(file, "%d\n", event_count) < 0) write_failed = 1;
+    for (i = 0; i < event_count && !write_failed; i++) {
+        if (fprintf(file, "%d %d %d %d\n",
+                    events[i].x, events[i].y,
+                    events[i].button, events[i].delay_ms) < 0)
+            write_failed = 1;
+    }
+
+    /* fclose 會把緩衝區寫入檔案，也必須檢查是否成功。 */
+    if (fclose(file) != 0) write_failed = 1;
+    if (write_failed)
+        printf("存檔失敗，macro.rec 可能不完整，請重新存檔。\n");
+    else
+        printf("已儲存 %d 筆點擊到 macro.rec（覆寫舊檔）。\n", event_count);
+    fflush(stdout);
 }
 
 void recorder_load(void)
