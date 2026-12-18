@@ -36,6 +36,7 @@ static void edit_settings(Settings *s)
     s->interval_ms = ask_int("間隔毫秒", MIN_INTERVAL_MS, MAX_INTERVAL_MS, s->interval_ms);
     s->button = ask_int("按鍵 0=左鍵 1=右鍵", 0, 1, s->button);
     s->count = ask_int("總共點幾下", 1, MAX_CLICKS, s->count);
+    s->double_click = ask_int("雙擊模式 0=否 1=是", 0, 1, s->double_click);
 }
 
 static void click_mode(const Settings *s)
