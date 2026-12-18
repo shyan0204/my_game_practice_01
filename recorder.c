@@ -4,7 +4,6 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <ctype.h>
-#include <string.h>
 #include <windows.h>
 #include "app.h"
 
@@ -128,6 +127,7 @@ stopped:
 void recorder_save(void)
 {
     FILE *file;
+    char temp_path[MAX_PATH];
     int i;
     int write_failed = 0;
 
@@ -137,9 +137,16 @@ void recorder_save(void)
         return;
     }
 
-    file = fopen("macro.rec", "w");
+    /* 在同一個資料夾建立獨立暫存檔，不先開啟或清空 macro.rec。 */
+    if (GetTempFileNameA(".", "rec", 0, temp_path) == 0) {
+        printf("無法建立存檔用暫存檔，原有 macro.rec 未變更（錯誤碼 %lu）。\n",
+               (unsigned long)GetLastError());
+        return;
+    }
+    file = fopen(temp_path, "w");
     if (file == NULL) {
-        perror("無法開啟 macro.rec 存檔");
+        perror("無法開啟存檔用暫存檔，原有 macro.rec 未變更");
+        DeleteFileA(temp_path);
         return;
     }
 
@@ -154,10 +161,20 @@ void recorder_save(void)
 
     /* fclose 會把緩衝區寫入檔案，也必須檢查是否成功。 */
     if (fclose(file) != 0) write_failed = 1;
-    if (write_failed)
-        printf("存檔失敗，macro.rec 可能不完整，請重新存檔。\n");
-    else
+    if (write_failed) {
+        DeleteFileA(temp_path);
+        printf("存檔失敗，原有 macro.rec 未變更，請重新存檔。\n");
+    } else if (!MoveFileExA(temp_path, "macro.rec",
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DWORD error = GetLastError();
+
+        DeleteFileA(temp_path);
+        printf("無法替換 macro.rec，原檔未變更（錯誤碼 %lu）。\n",
+               (unsigned long)error);
+    } else {
+        /* 同一磁碟內以新檔替換舊檔；不先刪除舊檔。 */
         printf("已儲存 %d 筆點擊到 macro.rec（覆寫舊檔）。\n", event_count);
+    }
     fflush(stdout);
 }
 
@@ -165,10 +182,16 @@ void recorder_save(void)
 static int read_record_line(FILE *file, int *values, int count)
 {
     char line[256], *cursor, *end;
-    int i;
+    size_t length = 0;
+    int i, ch;
 
-    if (fgets(line, sizeof line, file) == NULL) return 0;
-    if (strchr(line, '\n') == NULL && !feof(file)) return 0;
+    /* 逐位元組讀取，避免 NUL 被當成字串結尾而隱藏後面的壞資料。 */
+    while ((ch = fgetc(file)) != EOF && ch != '\n') {
+        if (ch == '\0' || length >= sizeof line - 1) return 0;
+        line[length++] = (char)ch;
+    }
+    if (ferror(file) || (ch == EOF && length == 0)) return 0;
+    line[length] = '\0';
     cursor = line;
     for (i = 0; i < count; i++) {
         long value;
@@ -192,7 +215,8 @@ void recorder_load(void)
     ClickEvent loaded[MAX_EVENTS];
     int count, i, ch;
 
-    file = fopen("macro.rec", "r");
+    /* 二進位模式保留原始位元組，Windows 的 Ctrl+Z 也不能隱藏尾端資料。 */
+    file = fopen("macro.rec", "rb");
     if (file == NULL) {
         perror("無法開啟 macro.rec 讀檔");
         return;
