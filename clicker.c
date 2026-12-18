@@ -1,4 +1,6 @@
 /* clicker.c - 連點功能（組員 A） */
+#include <stdlib.h>
+#include <time.h>
 #include <windows.h>
 #include "app.h"
 
@@ -18,18 +20,31 @@ void click_once(int button)
     SendInput(2, in, sizeof(INPUT));
 }
 
+/* 隨機間隔：每次等待取設定值的正負 20%，讓節奏比較自然。
+   rand() % 41 - 20 得到 -20～+20；算完後一樣用 MIN_INTERVAL_MS 保底，
+   避免設定值很小時抖成 0 或負數。 */
+static int jitter_interval(int base)
+{
+    int percent = rand() % 41 - 20;
+    int value = base * (100 + percent) / 100;
+    if (value < MIN_INTERVAL_MS) value = MIN_INTERVAL_MS;
+    return value;
+}
+
 int clicker_run(const Settings *s)
 {
     int done = 0;
     int interval = s->interval_ms;
     int gap = s->double_click_gap_ms;
 
-    /* TODO(組員 A) 2：加上隨機間隔，例如設定值的正負 20% */
     /* TODO(組員 A) 3：統計總點擊數和花費時間，並在結束後顯示 */
 
     /* 保險：間隔不得小於 MIN_INTERVAL_MS，避免滑鼠失控 */
     if (interval < MIN_INTERVAL_MS) interval = MIN_INTERVAL_MS;
     if (gap < MIN_INTERVAL_MS) gap = MIN_INTERVAL_MS;
+
+    /* 以當前時間當種子，每次執行點擊的抖動序列才不會完全一樣 */
+    srand((unsigned int)time(NULL));
 
     while (done < s->count) {
         if (s->double_click) {
@@ -44,7 +59,8 @@ int clicker_run(const Settings *s)
             click_once(s->button);
         }
         done++;
-        if (wait_ms(interval)) break;     /* 按 F6 或 F8 就停 */
+        /* 每次等待都用抖動後的間隔；wait_ms 仍保留，F6/F8 隨時能停 */
+        if (wait_ms(jitter_interval(interval))) break;
     }
     return done;
 }
