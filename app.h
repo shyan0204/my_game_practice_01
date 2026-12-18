@@ -14,6 +14,7 @@ typedef struct {
     int button;         /* BUTTON_LEFT 或 BUTTON_RIGHT */
     int count;          /* 總共點幾下 */
     int double_click;   /* 1=雙擊模式（每一下是兩連擊），0=一般單擊 */
+    int double_click_gap_ms; /* 雙擊模式下，兩下之間的間隔（毫秒） */
 } Settings;
 
 /* hotkey.c（組長） */
