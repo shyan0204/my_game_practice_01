@@ -1,4 +1,5 @@
 /* clicker.c - 連點功能（組員 A） */
+#include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 #include <windows.h>
@@ -36,8 +37,7 @@ int clicker_run(const Settings *s)
     int done = 0;
     int interval = s->interval_ms;
     int gap = s->double_click_gap_ms;
-
-    /* TODO(組員 A) 3：統計總點擊數和花費時間，並在結束後顯示 */
+    DWORD start, elapsed;   /* 計時：記錄這次連點花了多久 */
 
     /* 保險：間隔不得小於 MIN_INTERVAL_MS，避免滑鼠失控 */
     if (interval < MIN_INTERVAL_MS) interval = MIN_INTERVAL_MS;
@@ -45,6 +45,8 @@ int clicker_run(const Settings *s)
 
     /* 以當前時間當種子，每次執行點擊的抖動序列才不會完全一樣 */
     srand((unsigned int)time(NULL));
+
+    start = GetTickCount();    /* 開始點之前先記下起始時間 */
 
     while (done < s->count) {
         if (s->double_click) {
@@ -62,5 +64,14 @@ int clicker_run(const Settings *s)
         /* 每次等待都用抖動後的間隔；wait_ms 仍保留，F6/F8 隨時能停 */
         if (wait_ms(jitter_interval(interval))) break;
     }
+
+    /* 結束後顯示統計：點擊數由 main.c 負責印，這裡補上花費時間。
+       GetTickCount() 約 49.7 天會繞圈，但無號數扣減在繞圈後
+       照樣得到正確差值，不必額外處理。 */
+    elapsed = GetTickCount() - start;
+    printf("花費時間：%lu 毫秒（%.2f 秒）。\n",
+           (unsigned long)elapsed, elapsed / 1000.0);
+    fflush(stdout);
+
     return done;
 }
