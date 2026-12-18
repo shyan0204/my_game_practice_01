@@ -37,6 +37,7 @@ static void edit_settings(Settings *s)
     s->button = ask_int("按鍵 0=左鍵 1=右鍵", 0, 1, s->button);
     s->count = ask_int("總共點幾下", 1, MAX_CLICKS, s->count);
     s->double_click = ask_int("雙擊模式 0=否 1=是", 0, 1, s->double_click);
+    s->double_click_gap_ms = ask_int("雙擊間隔毫秒", MIN_INTERVAL_MS, MAX_INTERVAL_MS, s->double_click_gap_ms);
 }
 
 static void click_mode(const Settings *s)
