@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <windows.h>
 #include "app.h"
+#include "marker.h"
 
 /* 讀一整行；讀不到就回傳 0 */
 static int read_line(char *buf, int size)
@@ -109,7 +110,11 @@ static void fixed_click_mode(const Settings *s)
         FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
         return;
     }
-    printf("F6 開／關　F7 重選位置　F8 回主選單\n");
+    printf("F6 開／關　F7 重選位置　F9 標記視窗穿透／拖曳　F8 回主選單\n");
+    if (marker_ready())
+        printf("標記視窗已啟動：拖曳它就會帶著點擊位置走。\n");
+    else
+        printf("（警告：標記視窗啟動失敗，改用捕捉到的位置）\n");
     fflush(stdout);
 
     last_status = GetTickCount();
@@ -117,13 +122,33 @@ static void fixed_click_mode(const Settings *s)
     while (1) {
         if (key_pressed(VK_F8)) break;
 
+        /* F9：切換標記視窗「拖曳／穿透」模式 */
+        if (key_pressed(VK_F9)) {
+            int through = (marker_mode() == MARKER_MODE_THROUGH);
+            marker_set_through(!through);
+            printf("標記視窗：%s\n",
+                   through ? "拖曳模式（按住可以拖著走）"
+                           : "穿透模式（點擊會落到後面的視窗）");
+            fflush(stdout);
+        }
+
+        /* 標記視窗優先於最初捕捉的位置：每圈對齊標記中心，
+           拖曳標記就等於帶著點擊位置走 */
+        if (marker_ready()) {
+            int mx, my;
+            if (marker_pos(&mx, &my) && (mx != p.x || my != p.y)) {
+                p.x = mx;
+                p.y = my;
+            }
+        }
+
         /* F7：關閉中才能重選位置；點擊中先提示，避免和 SetCursorPos 打架 */
         if (key_pressed(VK_F7)) {
             if (running) {
                 printf("點擊中無法重選位置，請先按 F6 關閉。\n");
                 fflush(stdout);
             } else if (capture_position(&p)) {
-                printf("F6 開／關　F7 重選位置　F8 回主選單\n");
+                printf("F6 開／關　F7 重選位置　F9 標記視窗穿透／拖曳　F8 回主選單\n");
                 fflush(stdout);
             }
         }
@@ -201,7 +226,18 @@ int main(void)
     char buf[16];
 
     SetConsoleOutputCP(CP_UTF8);    /* 讓中文正常顯示 */
-    SetProcessDPIAware();           /* 螢幕縮放時，滑鼠座標才會準 */
+
+    /* 螢幕縮放時，滑鼠座標才會準。TDM gcc 的 libuser32 沒有
+       SetProcessDPIAware 這個符號，直接呼叫會連結失敗，
+       所以在執行期用 GetProcAddress 動態取得。 */
+    {
+        typedef BOOL (WINAPI *fn_t)(void);
+        HMODULE h = LoadLibrary("user32.dll");
+        fn_t f = h ? (fn_t)GetProcAddress(h, "SetProcessDPIAware") : NULL;
+        if (f) f();
+    }
+
+    marker_init();   /* 啟動標記視窗（永遠在最上層的小方塊） */
 
     while (1) {
         show_menu(&s);
