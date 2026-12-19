@@ -62,24 +62,18 @@ static void click_mode(const Settings *s)
     FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
 }
 
-/* 固定位置連點：先捕捉滑鼠位置，之後都點在同一個位置，
-   滑鼠移開也不影響。F6 開／關（可反覆開關），F8 回主選單。
-   次數無限，手動關；間隔與按鍵沿用 [1] 的設定。 */
-static void fixed_click_mode(const Settings *s)
+/* 倒數 3 秒後捕捉滑鼠位置；回傳 1＝成功捕捉，0＝按 F8 取消。
+   倒數期間按 F6 只同步狀態、不影響。 */
+static int capture_position(POINT *p)
 {
-    POINT p;
-    int running = 0;    /* 1 = 正在點擊 */
-    int total = 0;      /* 累計點了多少下 */
     int i;
-    DWORD last_status;
-
-    printf("\n把滑鼠移到要點的位置，3 秒後捕捉（F8 取消）。\n");
-    fflush(stdout);
 
     key_pressed(VK_F6);     /* 先讀一次，忽略進來之前按的 */
     key_pressed(VK_F8);
 
-    /* 倒數 3 秒；期間按 F8 取消，按 F6 只同步狀態、不影響 */
+    printf("\n把滑鼠移到要點的位置，3 秒後捕捉（F8 取消）。\n");
+    fflush(stdout);
+
     for (i = 3; i > 0; i--) {
         DWORD start = GetTickCount();
         printf("%d…\r", i);
@@ -88,23 +82,51 @@ static void fixed_click_mode(const Settings *s)
             if (key_pressed(VK_F8)) {
                 printf("\n已取消，沒有捕捉位置。\n");
                 fflush(stdout);
-                FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
-                return;
+                return 0;
             }
             key_pressed(VK_F6);
             Sleep(10);
         }
     }
 
-    GetCursorPos(&p);
-    printf("\n已捕捉位置 (%ld, %ld)\n", p.x, p.y);
-    printf("F6 開／關　F8 回主選單\n");
+    GetCursorPos(p);
+    printf("\n已捕捉位置 (%ld, %ld)\n", p->x, p->y);
+    fflush(stdout);
+    return 1;
+}
+
+/* 固定位置連點：先捕捉滑鼠位置，之後都點在同一個位置，
+   滑鼠移開也不影響。F6 開／關（可反覆開關），F7 重新選擇位置，F8 回主選單。
+   次數無限，手動關；間隔與按鍵沿用 [1] 的設定。 */
+static void fixed_click_mode(const Settings *s)
+{
+    POINT p;
+    int running = 0;    /* 1 = 正在點擊 */
+    int total = 0;      /* 累計點了多少下 */
+    DWORD last_status;
+
+    if (!capture_position(&p)) {
+        FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
+        return;
+    }
+    printf("F6 開／關　F7 重選位置　F8 回主選單\n");
     fflush(stdout);
 
     last_status = GetTickCount();
 
     while (1) {
         if (key_pressed(VK_F8)) break;
+
+        /* F7：關閉中才能重選位置；點擊中先提示，避免和 SetCursorPos 打架 */
+        if (key_pressed(VK_F7)) {
+            if (running) {
+                printf("點擊中無法重選位置，請先按 F6 關閉。\n");
+                fflush(stdout);
+            } else if (capture_position(&p)) {
+                printf("F6 開／關　F7 重選位置　F8 回主選單\n");
+                fflush(stdout);
+            }
+        }
 
         if (key_pressed(VK_F6)) {
             running = !running;
