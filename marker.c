@@ -4,7 +4,7 @@
  *  - 拖曳模式（預設）：可以按住拖曳移動，點擊被視窗吃掉
  *  - 穿透模式：加上 WS_EX_TRANSPARENT，滑鼠點擊直接穿透到後面的視窗
  * 兩種模式用 F9 切換。主程式用 marker_pos() 讀取視窗中心座標，
- * 固定點連點模式就把滑鼠移去那里再點。
+ * 固定點連點模式就把滑鼠移去那裡再點。
  *
  * 注意：本檔需要加入編譯命令，例如：
  *   gcc -Wall -Wextra main.c clicker.c recorder.c hotkey.c marker.c -luser32
@@ -119,7 +119,7 @@ static DWORD WINAPI marker_thread(LPVOID arg)
     GetCursorPos(&pt);
     hwnd = CreateWindowEx(
         WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-        MARKER_CLASS, "Marker", WS_POPUP,
+        MARKER_CLASS, "Marker", WS_POPUP | WS_VISIBLE,
         pt.x - MARKER_SIZE_W / 2, pt.y - MARKER_SIZE_H / 2,
         MARKER_SIZE_W, MARKER_SIZE_H,
         NULL, NULL, wc.hInstance, NULL);
