@@ -18,11 +18,13 @@
 #include <fcntl.h>
 #include <process.h>
 #include "app.h"
+#include "marker.h"
 
 #define WINDOW_CLASS L"AutoMousePanel"
 #define MSG_LOG (WM_APP + 1)
 #define MSG_DONE (WM_APP + 2)
 #define MSG_STARTED (WM_APP + 3)
+#define MSG_CAPTURED (WM_APP + 4)
 #define COLOR_BG RGB(244, 246, 250)
 #define COLOR_INK RGB(26, 38, 59)
 #define COLOR_MUTED RGB(99, 112, 134)
@@ -32,17 +34,21 @@
 
 enum { ID_INTERVAL = 101, ID_COUNT, ID_BUTTON, ID_CLICK,
        ID_RECORD, ID_PLAY, ID_SAVE, ID_LOAD, ID_STOP, ID_CLEAR,
-       ID_DOUBLE, ID_GAP };
-enum { JOB_CLICK = 1, JOB_RECORD, JOB_PLAY, JOB_SAVE, JOB_LOAD };
+       ID_DOUBLE, ID_GAP, ID_MODE, ID_CAPTURE, ID_MARKER };
+enum { JOB_CLICK = 1, JOB_RECORD, JOB_PLAY, JOB_SAVE, JOB_LOAD, JOB_CAPTURE };
+enum { POSITION_CURSOR, POSITION_FIXED, POSITION_MARKER };
 
 typedef struct {
     HWND window;
     int job;
     Settings settings;
+    int position_mode;
+    POINT target;
 } Work;
 
 static HWND main_window, interval_edit, count_edit, button_combo, gap_edit;
 static HWND status_text, elapsed_text, log_edit, shortcut_text;
+static HWND mode_combo, mode_label, target_text;
 static HWND labels[7];
 static HFONT font_body, font_small, font_title, font_heading, font_clock;
 static HBRUSH brush_white, brush_bg;
@@ -50,6 +56,8 @@ static HANDLE work_thread, log_thread;
 static int log_read_fd = -1;
 static int dpi = 96, busy, active_job, close_when_done;
 static int f6_registered, f8_registered, hotkey_warning;
+static int f7_registered, f9_registered, fixed_valid, active_position;
+static POINT fixed_target;
 static int edit_text_height;
 /* 數字輸入框的外框位置（以 96 DPI 為準）：x、y、寬、高。 */
 static const int field_box[3][4] = {
@@ -57,6 +65,16 @@ static const int field_box[3][4] = {
 };
 static ULONGLONG started_at;
 static volatile LONG stop_requested;
+
+static int position_mode(void)
+{
+    return (int)SendMessageW(mode_combo, CB_GETCURSEL, 0, 0);
+}
+
+static int stoppable_job(int job)
+{
+    return job == JOB_CLICK || job == JOB_RECORD || job == JOB_PLAY || job == JOB_CAPTURE;
+}
 
 static int px(int value) { return MulDiv(value, dpi, 96); }
 
@@ -176,7 +194,7 @@ static unsigned __stdcall run_work(void *argument)
     int seconds;
     free(argument);
 
-    if (work.job == JOB_CLICK || work.job == JOB_RECORD) {
+    if (work.job == JOB_CLICK || work.job == JOB_RECORD || work.job == JOB_CAPTURE) {
         for (seconds = 3; seconds > 0; seconds--) {
             printf("%d 秒後開始，請切換到目標視窗……\n", seconds);
             if (wait_ms(1000)) {
@@ -186,13 +204,55 @@ static unsigned __stdcall run_work(void *argument)
         }
     }
     if (InterlockedCompareExchange(&stop_requested, 0, 0)) goto finished;
+    if (work.job == JOB_CAPTURE ||
+        (work.job == JOB_CLICK && work.position_mode == POSITION_FIXED && !fixed_valid)) {
+        if (!GetCursorPos(&work.target)) {
+            printf("無法捕捉滑鼠位置，未執行點擊。\n");
+            goto finished;
+        }
+        if (work.position_mode == POSITION_MARKER &&
+            !marker_move_to(work.target.x, work.target.y)) {
+            printf("標記移動失敗，保留原來位置。\n");
+            goto finished;
+        }
+        PostMessageW(work.window, MSG_CAPTURED,
+            (WPARAM)(INT_PTR)work.target.x, (LPARAM)(INT_PTR)work.target.y);
+        printf("已捕捉固定位置 (%ld, %ld)。\n", work.target.x, work.target.y);
+        if (work.job == JOB_CAPTURE) goto finished;
+    }
     PostMessageW(work.window, MSG_STARTED, (WPARAM)work.job, 0);
 
     switch (work.job) {
     case JOB_CLICK: {
-        int done = clicker_run(&work.settings);
-        printf("連點結束，共完成 %d 次（%s模式）。\n", done,
-               work.settings.double_click ? "雙擊" : "單擊");
+        if (work.position_mode == POSITION_CURSOR) {
+            int done = clicker_run(&work.settings);
+            printf("連點結束，共完成 %d 次（%s模式）。\n", done,
+                   work.settings.double_click ? "雙擊" : "單擊");
+        } else {
+            unsigned long long done = 0;
+            int x = work.target.x, y = work.target.y;
+            ULONGLONG start = GetTickCount64();
+            if (work.position_mode == POSITION_MARKER &&
+                (!marker_pos(&x, &y) || !marker_set_mode_checked(1))) {
+                printf("標記視窗尚未就緒或無法穿透，未執行點擊。\n");
+                marker_set_through(0);
+                break;
+            }
+            printf("固定位置連點 (%d, %d)：F6／F8 停止，無限次單擊。\n", x, y);
+            while (!key_pressed(VK_F6) && !key_pressed(VK_F8)) {
+                if (!SetCursorPos(x, y)) {
+                    printf("無法移動至目標位置，已停止。\n");
+                    break;
+                }
+                if (key_pressed(VK_F6) || key_pressed(VK_F8)) break;
+                click_once(work.settings.button);
+                done++;
+                if (wait_ms(work.settings.interval_ms)) break;
+            }
+            if (work.position_mode == POSITION_MARKER) marker_set_through(0);
+            printf("固定位置連點結束，共 %llu 下，花費 %llu 毫秒。\n",
+                done, GetTickCount64() - start);
+        }
         break;
     }
     case JOB_RECORD: recorder_record(); break;
@@ -262,26 +322,77 @@ static void layout(HWND window)
     place(labels[6], 200, 260, 140, 24);
     place_field(gap_edit, 2);
     place(GetDlgItem(window, ID_CLICK), 44, 338, 296, 38);
+    place(mode_label, 44, 380, 296, 20);
+    place(mode_combo, 44, 404, 296, 150);
+    place(GetDlgItem(window, ID_CAPTURE), 396, 370, half, 34);
+    place(GetDlgItem(window, ID_MARKER), 408 + half, 370, half, 34);
+    place(target_text, 396, 412, right_width, 30);
     place(GetDlgItem(window, ID_RECORD), 396, 204, half, 42);
     place(GetDlgItem(window, ID_PLAY), 408 + half, 204, half, 42);
     place(GetDlgItem(window, ID_SAVE), 396, 260, half, 38);
     place(GetDlgItem(window, ID_LOAD), 408 + half, 260, half, 38);
     place(labels[3], 396, 163, right_width, 30);
-    place(labels[4], 396, 316, right_width, 62);
-    place(status_text, 44, 428, width - 420, 38);
-    place(elapsed_text, width - 328, 429, 116, 36);
-    place(GetDlgItem(window, ID_STOP), width - 194, 426, 150, 42);
-    place(GetDlgItem(window, ID_CLEAR), width - 156, 520, 112, 30);
-    place(labels[5], 44, 519, 240, 32);
-    place(log_edit, 44, 562, width - 88, height - 624);
+    place(labels[4], 396, 316, right_width, 48);
+    place(status_text, 44, 492, width - 420, 38);
+    place(elapsed_text, width - 328, 493, 116, 36);
+    place(GetDlgItem(window, ID_STOP), width - 194, 490, 150, 42);
+    place(GetDlgItem(window, ID_CLEAR), width - 156, 584, 112, 30);
+    place(labels[5], 44, 583, 240, 32);
+    place(log_edit, 44, 626, width - 88, height - 688);
     place(shortcut_text, 24, height - 30, width - 48, 24);
     InvalidateRect(window, NULL, TRUE);
+}
+
+static void refresh_position_controls(void)
+{
+    int mode = position_mode();
+    int cursor = mode == POSITION_CURSOR;
+    EnableWindow(count_edit, !busy && cursor);
+    EnableWindow(GetDlgItem(main_window, ID_DOUBLE), !busy && cursor);
+    EnableWindow(gap_edit, !busy && cursor &&
+        SendMessageW(GetDlgItem(main_window, ID_DOUBLE), BM_GETCHECK, 0, 0) == BST_CHECKED);
+    EnableWindow(GetDlgItem(main_window, ID_CAPTURE), !busy && !cursor);
+    EnableWindow(GetDlgItem(main_window, ID_MARKER), mode == POSITION_MARKER &&
+        (!busy || (active_job == JOB_CLICK && active_position == POSITION_MARKER)));
+    SetWindowTextW(mode_label, cursor ? L"連點位置" : L"連點位置（無限次單擊，F8 停止）");
+}
+
+static void refresh_target_text(void)
+{
+    wchar_t text[128];
+    int mode = position_mode(), x, y;
+    if (mode == POSITION_MARKER && marker_pos(&x, &y))
+        swprintf(text, 128, L"標記中心 (%d, %d) · %ls", x, y,
+            marker_mode() == MARKER_MODE_THROUGH ? L"穿透" : L"可拖曳");
+    else if (mode == POSITION_FIXED && fixed_valid)
+        swprintf(text, 128, L"固定座標 (%ld, %ld) · F7 重選", fixed_target.x, fixed_target.y);
+    else if (mode == POSITION_FIXED)
+        wcscpy(text, L"尚未定位；開始或 F7 倒數 3 秒捕捉");
+    else if (mode == POSITION_MARKER)
+        wcscpy(text, L"標記視窗不可用，請重新選取模式");
+    else wcscpy(text, L"一般連點跟隨目前游標位置");
+    SetWindowTextW(target_text, text);
+}
+
+static void change_position_mode(void)
+{
+    if (position_mode() == POSITION_MARKER) {
+        marker_init();
+        if (!marker_ready()) printf("無法建立標記視窗，請使用固定座標模式。\n");
+        else {
+            marker_set_through(0);
+            marker_show(1);
+        }
+    } else if (marker_ready()) marker_show(0);
+    refresh_position_controls();
+    refresh_target_text();
+    InvalidateRect(main_window, NULL, FALSE);
 }
 
 static void set_busy(int value)
 {
     int ids[] = { ID_INTERVAL, ID_COUNT, ID_BUTTON, ID_DOUBLE, ID_GAP, ID_CLICK,
-                  ID_RECORD, ID_PLAY, ID_SAVE, ID_LOAD };
+                  ID_RECORD, ID_PLAY, ID_SAVE, ID_LOAD, ID_MODE };
     size_t i;
     busy = value;
     for (i = 0; i < sizeof ids / sizeof ids[0]; i++)
@@ -289,7 +400,8 @@ static void set_busy(int value)
     EnableWindow(gap_edit, !value &&
         SendMessageW(GetDlgItem(main_window, ID_DOUBLE), BM_GETCHECK, 0, 0) == BST_CHECKED);
     EnableWindow(GetDlgItem(main_window, ID_STOP),
-                 value && active_job <= JOB_PLAY);
+                 value && stoppable_job(active_job));
+    refresh_position_controls();
     InvalidateRect(main_window, NULL, FALSE);
     /* 狀態與計時文字的顏色依忙碌狀態而定，需要一起重畫。 */
     InvalidateRect(status_text, NULL, TRUE);
@@ -298,10 +410,25 @@ static void set_busy(int value)
 
 static void request_stop(void)
 {
-    if (!busy || active_job > JOB_PLAY) return;
+    if (!busy || !stoppable_job(active_job)) return;
     InterlockedExchange(&stop_requested, 1);
     SetWindowTextW(status_text, L"正在停止，請稍候……");
     EnableWindow(GetDlgItem(main_window, ID_STOP), FALSE);
+}
+
+static void toggle_marker_mode(void)
+{
+    if (position_mode() != POSITION_MARKER || !marker_ready()) return;
+    if (busy && (active_job != JOB_CLICK || active_position != POSITION_MARKER)) return;
+    if (busy) {
+        /* 先通知工作執行緒停止，結束前維持穿透，避免攔到最後一擊。 */
+        request_stop();
+        printf("先停止標記連點，結束後恢復拖曳模式。\n");
+    } else {
+        int through = marker_mode() != MARKER_MODE_THROUGH;
+        if (!marker_set_mode_checked(through)) printf("無法切換標記模式。\n");
+        refresh_target_text();
+    }
 }
 
 static void start_work(int job)
@@ -320,14 +447,16 @@ static void start_work(int job)
             return;
         }
         GetWindowTextW(count_edit, text, 32);
-        if (!parse_number(text, 1, MAX_CLICKS, &settings.count)) {
+        if (position_mode() == POSITION_CURSOR &&
+            !parse_number(text, 1, MAX_CLICKS, &settings.count)) {
             MessageBoxW(main_window, L"點擊次數請輸入 1～10000。", L"請檢查設定", MB_OK | MB_ICONINFORMATION);
             SetFocus(count_edit);
             return;
         }
         settings.button = (int)SendMessageW(button_combo, CB_GETCURSEL, 0, 0);
         if (settings.button != BUTTON_LEFT && settings.button != BUTTON_RIGHT) return;
-        settings.double_click = SendMessageW(GetDlgItem(main_window, ID_DOUBLE),
+        settings.double_click = position_mode() == POSITION_CURSOR &&
+            SendMessageW(GetDlgItem(main_window, ID_DOUBLE),
                                              BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (settings.double_click) {
             GetWindowTextW(gap_edit, text, 32);
@@ -346,11 +475,21 @@ static void start_work(int job)
     work->window = main_window;
     work->job = job;
     work->settings = settings;
+    work->position_mode = position_mode();
+    work->target = fixed_target;
+    if (job == JOB_CLICK && work->position_mode == POSITION_MARKER && !marker_ready()) {
+        free(work);
+        MessageBoxW(main_window, L"標記視窗不可用，請重新選取標記模式。", L"AutoMouse", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
     InterlockedExchange(&stop_requested, 0);
     /* 忽略啟動操作時仍按住的快捷鍵，避免 F6 一開始就取消倒數。 */
     key_pressed(VK_F6);
     key_pressed(VK_F8);
     active_job = job;
+    active_position = work->position_mode;
+    /* 標記不介入錄製、重播或倒數捕捉，避免擋住目標。 */
+    if (marker_ready() && job != JOB_CLICK) marker_show(0);
     started_at = GetTickCount64();
     SetWindowTextW(elapsed_text, L"00:00");
     SetWindowTextW(status_text,
@@ -360,11 +499,13 @@ static void start_work(int job)
     set_busy(1);
     printf("──────── %s ────────\n",
            job == JOB_CLICK ? "開始連點" : job == JOB_RECORD ? "錄製動作" :
-           job == JOB_PLAY ? "重播動作" : job == JOB_SAVE ? "儲存紀錄" : "讀取紀錄");
+           job == JOB_PLAY ? "重播動作" : job == JOB_SAVE ? "儲存紀錄" :
+           job == JOB_LOAD ? "讀取紀錄" : "倒數捕捉位置");
     thread = _beginthreadex(NULL, 0, run_work, work, 0, NULL);
     if (!thread) {
         free(work);
         set_busy(0);
+        change_position_mode();
         SetWindowTextW(status_text, L"無法啟動工作，請再試一次。");
         return;
     }
@@ -440,10 +581,10 @@ static void paint_window(HWND window)
     draw_text(dc, font_title, COLOR_INK, L"AutoMouse", 26, 16, 400, 42);
     draw_text(dc, font_body, COLOR_MUTED, L"滑鼠自動化工作台", 28, 62, 460, 26);
     draw_text(dc, font_small, COLOR_MUTED, L"本機離線  /  Windows", width - 218, 33, 194, 26);
-    card(dc, 24, 112, 336, 280);
-    card(dc, 376, 112, width - 400, 280);
-    card(dc, 24, 408, width - 48, 82);
-    card(dc, 24, 506, width - 48, height - 550);
+    card(dc, 24, 112, 336, 344);
+    card(dc, 376, 112, width - 400, 344);
+    card(dc, 24, 472, width - 48, 82);
+    card(dc, 24, 570, width - 48, height - 614);
     draw_field(dc, 0, interval_edit);
     draw_field(dc, 1, count_edit);
     draw_field(dc, 2, gap_edit);
@@ -545,8 +686,17 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM
         labels[6] = control(window, L"STATIC", L"雙擊間隔（毫秒）", 0, 0, font_small);
         gap_edit = control(window, L"EDIT", L"100", WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, ID_GAP, font_body);
         SendMessageW(gap_edit, EM_LIMITTEXT, 9, 0);
+        mode_label = control(window, L"STATIC", L"連點位置", 0, 0, font_small);
+        mode_combo = control(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST, ID_MODE, font_body);
+        SendMessageW(mode_combo, CB_ADDSTRING, 0, (LPARAM)L"跟隨游標（依設定次數）");
+        SendMessageW(mode_combo, CB_ADDSTRING, 0, (LPARAM)L"固定座標（倒數捕捉）");
+        SendMessageW(mode_combo, CB_ADDSTRING, 0, (LPARAM)L"標記視窗（拖曳定位）");
+        SendMessageW(mode_combo, CB_SETCURSEL, 0, 0);
+        target_text = control(window, L"STATIC", L"一般連點跟隨目前游標位置", SS_CENTERIMAGE, 0, font_small);
+        control(window, L"BUTTON", L"重選位置 F7", BS_OWNERDRAW | WS_TABSTOP, ID_CAPTURE, font_small);
+        control(window, L"BUTTON", L"拖曳／穿透 F9", BS_OWNERDRAW | WS_TABSTOP, ID_MARKER, font_small);
         labels[3] = control(window, L"STATIC", L"記下點擊位置、按鍵與操作節奏", 0, 0, font_small);
-        labels[4] = control(window, L"STATIC", L"錄製與重播開始前倒數 3 秒。\r\n只記錄點擊；不記錄拖曳與鍵盤文字。", 0, 0, font_small);
+        labels[4] = control(window, L"STATIC", L"錄製與重播開始前倒數 3 秒。\r\n可記錄點擊、按住與拖曳；不記錄鍵盤文字。", 0, 0, font_small);
         control(window, L"BUTTON", L"開始連點", BS_OWNERDRAW | WS_TABSTOP, ID_CLICK, font_body);
         control(window, L"BUTTON", L"錄製動作", BS_OWNERDRAW | WS_TABSTOP, ID_RECORD, font_body);
         control(window, L"BUTTON", L"重播動作", BS_OWNERDRAW | WS_TABSTOP, ID_PLAY, font_body);
@@ -559,7 +709,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM
         labels[5] = control(window, L"STATIC", L"執行紀錄", 0, 0, font_heading);
         log_edit = control(window, L"EDIT", L"歡迎使用 AutoMouse。請選擇連點、錄製或重播。\r\n儲存與讀取使用程式資料夾內的 macro.rec。\r\n", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, 0, font_body);
         SendMessageW(log_edit, EM_SETLIMITTEXT, 65535, 0);
-        shortcut_text = control(window, L"STATIC", L"F6 開始／停止連點  ·  F8 緊急停止  ｜  紀錄檔：macro.rec", 0, 0, font_small);
+        shortcut_text = control(window, L"STATIC", L"F6 開始／停止 · F7 重選位置 · F8 停止 · F9 標記拖曳／穿透", 0, 0, font_small);
         set_busy(0);
         SetTimer(window, 1, 200, NULL);
         return 0;
@@ -569,7 +719,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM
     case WM_GETMINMAXINFO: {
         MINMAXINFO *limits = (MINMAXINFO *)lp;
         limits->ptMinTrackSize.x = px(900);
-        limits->ptMinTrackSize.y = px(760);
+        limits->ptMinTrackSize.y = px(820);
         return 0;
     }
     case WM_PAINT:
@@ -589,7 +739,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM
         else if (from == status_text && busy)
             color = InterlockedCompareExchange(&stop_requested, 0, 0) ? COLOR_WARN : COLOR_BLUE;
         else if (from == elapsed_text) color = busy ? COLOR_INK : COLOR_MUTED;
-        else if (from == labels[3] || from == labels[4]) color = COLOR_MUTED;
+        else if (from == labels[3] || from == labels[4] || from == target_text) color = COLOR_MUTED;
         SetTextColor(dc, color);
         SetBkMode(dc, TRANSPARENT);
         if (from == shortcut_text) return (LRESULT)brush_bg;
@@ -615,6 +765,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM
         return 0;
     }
     case WM_COMMAND:
+        if (LOWORD(wp) == ID_MODE && HIWORD(wp) == CBN_SELCHANGE) {
+            if (!busy) change_position_mode();
+            return 0;
+        }
         if ((HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) &&
             (LOWORD(wp) == ID_INTERVAL || LOWORD(wp) == ID_COUNT || LOWORD(wp) == ID_GAP)) {
             RECT box;
@@ -635,17 +789,27 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM
         case ID_SAVE: start_work(JOB_SAVE); break;
         case ID_LOAD: start_work(JOB_LOAD); break;
         case ID_STOP: request_stop(); break;
+        case ID_CAPTURE:
+            if (!busy && position_mode() != POSITION_CURSOR) start_work(JOB_CAPTURE);
+            break;
+        case ID_MARKER: toggle_marker_mode(); break;
         case ID_CLEAR: SetWindowTextW(log_edit, L""); break;
         }
         return 0;
     case WM_HOTKEY:
         if (wp == VK_F8) request_stop();
+        else if (wp == VK_F7) {
+            if (!busy && position_mode() != POSITION_CURSOR) start_work(JOB_CAPTURE);
+            else if (busy) printf("請先停止操作，再重選位置。\n");
+        }
+        else if (wp == VK_F9) toggle_marker_mode();
         else if (wp == VK_F6) {
             if (busy) request_stop();
             else start_work(JOB_CLICK);
         }
         return 0;
     case WM_TIMER:
+        refresh_target_text();
         if (busy) {
             wchar_t text[40];
             ULONGLONG seconds = (GetTickCount64() - started_at) / 1000;
@@ -664,6 +828,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM
             wp == JOB_PLAY ? L"正在重播 · F6／F8 停止" :
             wp == JOB_SAVE ? L"正在儲存紀錄……" : L"正在讀取紀錄……");
         return 0;
+    case MSG_CAPTURED:
+        fixed_target.x = (LONG)(INT_PTR)wp;
+        fixed_target.y = (LONG)(INT_PTR)lp;
+        fixed_valid = 1;
+        refresh_target_text();
+        return 0;
     case MSG_DONE:
         if (work_thread) {
             WaitForSingleObject(work_thread, INFINITE);
@@ -671,6 +841,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM
             work_thread = NULL;
         }
         set_busy(0);
+        change_position_mode();
         SetWindowTextW(status_text, L"作業已結束，請查看紀錄");
         if (close_when_done) DestroyWindow(window);
         return 0;
@@ -681,9 +852,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wp, LPARAM
         } else DestroyWindow(window);
         return 0;
     case WM_DESTROY:
+        marker_shutdown();
         KillTimer(window, 1);
         if (f6_registered) UnregisterHotKey(window, VK_F6);
         if (f8_registered) UnregisterHotKey(window, VK_F8);
+        if (f7_registered) UnregisterHotKey(window, VK_F7);
+        if (f9_registered) UnregisterHotKey(window, VK_F9);
         DeleteObject(font_body);
         DeleteObject(font_small);
         DeleteObject(font_title);
@@ -741,7 +915,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
     klass.hIcon = LoadIconW(NULL, IDI_APPLICATION);
     klass.lpszClassName = WINDOW_CLASS;
     if (!RegisterClassExW(&klass)) return 1;
-    size = (RECT){0, 0, px(960), px(720)};
+    size = (RECT){0, 0, px(960), px(800)};
     AdjustWindowRectEx(&size, WS_OVERLAPPEDWINDOW, FALSE, 0);
     main_window = CreateWindowExW(0, WINDOW_CLASS, L"AutoMouse · 滑鼠自動化工作台",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -758,7 +932,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
 
     f6_registered = RegisterHotKey(main_window, VK_F6, MOD_NOREPEAT, VK_F6);
     f8_registered = RegisterHotKey(main_window, VK_F8, MOD_NOREPEAT, VK_F8);
-    if (!f6_registered || !f8_registered) {
+    f7_registered = RegisterHotKey(main_window, VK_F7, MOD_NOREPEAT, VK_F7);
+    f9_registered = RegisterHotKey(main_window, VK_F9, MOD_NOREPEAT, VK_F9);
+    if (!f6_registered || !f8_registered || !f7_registered || !f9_registered) {
         hotkey_warning = 1;
         SetWindowTextW(shortcut_text, L"部分快捷鍵被其他程式使用；可使用面板按鈕，請先關閉其他連點器。");
         printf("部分全域快捷鍵註冊失敗，面板停止按鈕仍可使用。\n");

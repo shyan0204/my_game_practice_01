@@ -8,20 +8,46 @@
 #include "app.h"
 
 #define MAX_EVENTS 1000
+#define MOVE_SAMPLE_MS 16
+#define FORMAT_DRAG (-2)
+
+enum { EVENT_CLICK, EVENT_DOWN, EVENT_MOVE, EVENT_UP };
 
 typedef struct {
     int x, y;        /* 點擊時的螢幕座標 */
     int button;      /* BUTTON_LEFT 或 BUTTON_RIGHT */
     int delay_ms;    /* 第一筆從開始錄製算起，其餘從上一次點擊算起 */
+    int type;        /* 舊版點擊，或按下、拖曳移動、放開 */
 } ClickEvent;
 
-/* 保留在記憶體中，後續供重播和存檔使用。只儲存滑鼠點擊。 */
+/* 移動只在錄製中的按鍵被按住時取樣，不錄鍵盤或一般游標移動。 */
 static ClickEvent events[MAX_EVENTS];
 static int event_count = 0;
 
+static int append_event(int type, int button, POINT point, ULONGLONG *previous)
+{
+    ULONGLONG now = GetTickCount64();
+    ULONGLONG delay = now - *previous;
+    ClickEvent *event;
+
+    if (event_count >= MAX_EVENTS || delay > (ULONGLONG)INT_MAX) return 0;
+    event = &events[event_count++];
+    event->x = point.x;
+    event->y = point.y;
+    event->button = button;
+    event->delay_ms = (int)delay;
+    event->type = type;
+    *previous = now;
+    return 1;
+}
+
 void recorder_record(void)
 {
-    ULONGLONG previous_time;
+    ULONGLONG previous_time, last_move;
+    int held[2] = {0, 0};
+    int ignored[2];
+    POINT position = {0, 0}, last_position = {0, 0};
+    int button;
 
     /* 每次錄製重新開始；先同步按鍵狀態，忽略進入前就按住的鍵。 */
     event_count = 0;
@@ -29,70 +55,94 @@ void recorder_record(void)
     key_pressed(VK_RBUTTON);
     key_pressed(VK_F6);
     key_pressed(VK_F8);
+    for (button = 0; button < 2; button++)
+        ignored[button] = (GetAsyncKeyState(button == 0 ? VK_LBUTTON : VK_RBUTTON)
+                           & 0x8000) != 0;
 
-    printf("開始錄製滑鼠點擊，F6 結束，F8 緊急停止（最多 %d 筆）。\n",
+    printf("開始錄製滑鼠點擊與拖曳，F6 結束，F8 緊急停止（最多 %d 筆事件）。\n",
            MAX_EVENTS);
     fflush(stdout);
     previous_time = GetTickCount64();
+    last_move = previous_time;
 
     while (event_count < MAX_EVENTS) {
-        int button;
-
         if (key_pressed(VK_F6) || key_pressed(VK_F8)) break;
+        if (!GetCursorPos(&position)) {
+            printf("無法取得滑鼠位置，已停止錄製。\n");
+            break;
+        }
 
-        /* 分別偵測兩個按鍵，按住不放只記一筆。 */
+        /* 固定保留兩筆空間，停止或滿額時仍能補齊左右鍵放開。 */
+        if (event_count >= MAX_EVENTS - 2) {
+            printf("已達錄製容量，停止並補齊放開事件。\n");
+            break;
+        }
         for (button = BUTTON_LEFT; button <= BUTTON_RIGHT; button++) {
             int vk = button == BUTTON_LEFT ? VK_LBUTTON : VK_RBUTTON;
-            POINT position;
-            ULONGLONG now, delay;
-
-            if (!key_pressed(vk)) continue;
-            if (!GetCursorPos(&position)) {
-                printf("無法取得滑鼠位置，已停止錄製。\n");
+            int down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+            if (ignored[button]) {
+                if (!down) ignored[button] = 0;
+                continue;
+            }
+            if (down == held[button]) continue;
+            if (event_count >= MAX_EVENTS - 2) goto finished;
+            if (!append_event(down ? EVENT_DOWN : EVENT_UP, button,
+                              position, &previous_time)) {
+                printf("錄製間隔過長，已停止錄製。\n");
                 goto finished;
             }
-
-            now = GetTickCount64();
-            delay = now - previous_time;
-            /* delay_ms 使用 int，避免長時間等待後轉型溢位。 */
-            if (delay > (ULONGLONG)INT_MAX) {
-                printf("點擊間隔過長，已停止錄製。\n");
-                goto finished;
-            }
-
-            events[event_count].x = position.x;
-            events[event_count].y = position.y;
-            events[event_count].button = button;
-            events[event_count].delay_ms = (int)delay;
-            event_count++;
-            previous_time = now;
-
-            if (event_count == MAX_EVENTS) break;
+            held[button] = down;
+            last_position = position;
+        }
+        if ((held[0] || held[1]) &&
+            event_count < MAX_EVENTS - 2 &&
+            (position.x != last_position.x || position.y != last_position.y) &&
+            GetTickCount64() - last_move >= MOVE_SAMPLE_MS) {
+            if (!append_event(EVENT_MOVE, 0, position, &previous_time)) break;
+            last_position = position;
+            last_move = previous_time;
         }
         Sleep(1);  /* 避免迴圈持續佔滿 CPU */
     }
 
 finished:
-    if (event_count == MAX_EVENTS)
-        printf("已達 %d 筆上限，自動停止。\n", MAX_EVENTS);
-    printf("錄製結束，共 %d 筆滑鼠點擊。\n", event_count);
+    for (button = 0; button < 2; button++) {
+        if (held[button]) {
+            /* 超長間隔也必須留下成對放開；終止時不額外等待。 */
+            ULONGLONG now = GetTickCount64();
+            if (!append_event(EVENT_UP, button, last_position, &previous_time))
+                append_event(EVENT_UP, button, last_position, &now);
+        }
+    }
+    printf("錄製結束，共 %d 筆滑鼠事件（含按下、拖曳與放開）。\n", event_count);
     fflush(stdout);
+}
+
+static int send_button(int button, int down)
+{
+    INPUT input = {0};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = button == BUTTON_LEFT
+        ? (down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP)
+        : (down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP);
+    return SendInput(1, &input, sizeof input) == 1;
 }
 
 void recorder_play(void)
 {
     int i, seconds;
     int done = 0;
+    int held[2] = {0, 0};
 
     if (event_count == 0) {
-        printf("目前沒有點擊紀錄，請先錄製。\n");
+        printf("目前沒有滑鼠紀錄，請先錄製。\n");
         return;
     }
 
     /* 同步按鍵狀態，後續由 wait_ms 偵測新按下的停止鍵。 */
     key_pressed(VK_F6);
     key_pressed(VK_F8);
-    printf("準備重播 %d 筆點擊，請切換到目標視窗。F6 或 F8 可停止。\n",
+    printf("準備重播 %d 筆滑鼠事件，請切換到目標視窗。F6 或 F8 可停止。\n",
            event_count);
 
     /* 倒數也使用可中斷的等待，不能直接 Sleep(3000)。 */
@@ -108,19 +158,34 @@ void recorder_play(void)
         if (!SetCursorPos(events[i].x, events[i].y)) {
             printf("無法移動滑鼠，已停止重播，共執行 %d 筆。\n", done);
             fflush(stdout);
-            return;
+            goto cleanup;
         }
         if (key_pressed(VK_F6) || key_pressed(VK_F8)) goto stopped;
-        click_once(events[i].button);
+        if (events[i].type == EVENT_CLICK) {
+            click_once(events[i].button);
+        } else if (events[i].type == EVENT_DOWN || events[i].type == EVENT_UP) {
+            int down = events[i].type == EVENT_DOWN;
+            if (!send_button(events[i].button, down)) {
+                printf("無法送出滑鼠事件，已停止重播，共執行 %d 筆。\n", done);
+                goto cleanup;
+            }
+            held[events[i].button] = down;
+        }
         done++;
     }
 
-    printf("重播完成，共執行 %d 筆點擊。\n", done);
+    printf("重播完成，共執行 %d 筆滑鼠事件。\n", done);
     fflush(stdout);
-    return;
+    goto cleanup;
 
 stopped:
-    printf("已中止重播，共執行 %d / %d 筆點擊。\n", done, event_count);
+    printf("已中止重播，共執行 %d / %d 筆滑鼠事件。\n", done, event_count);
+cleanup:
+    /* 只放開本次重播送出的按鍵，正常、F8、移動／輸入失敗都走這裡。 */
+    for (i = 0; i < 2; i++) {
+        if (held[i] && !send_button(i, 0))
+            printf("警告：無法放開滑鼠按鍵 %d，請手動按下再放開。\n", i);
+    }
     fflush(stdout);
 }
 
@@ -133,7 +198,7 @@ void recorder_save(void)
 
     /* 沒有紀錄時不開檔，避免清空先前已存好的 macro.rec。 */
     if (event_count == 0) {
-        printf("目前沒有點擊紀錄，請先錄製再存檔。\n");
+        printf("目前沒有滑鼠紀錄，請先錄製再存檔。\n");
         return;
     }
 
@@ -150,12 +215,12 @@ void recorder_save(void)
         return;
     }
 
-    /* 第一行是筆數，後面每行依序為 x、y、按鍵、時間差（毫秒）。 */
-    if (fprintf(file, "%d\n", event_count) < 0) write_failed = 1;
+    /* -2 為新版格式；舊程式會拒絕而不把拖曳當作一般點擊。 */
+    if (fprintf(file, "%d\n%d\n", FORMAT_DRAG, event_count) < 0) write_failed = 1;
     for (i = 0; i < event_count && !write_failed; i++) {
-        if (fprintf(file, "%d %d %d %d\n",
+        if (fprintf(file, "%d %d %d %d %d\n",
                     events[i].x, events[i].y,
-                    events[i].button, events[i].delay_ms) < 0)
+                    events[i].button, events[i].delay_ms, events[i].type) < 0)
             write_failed = 1;
     }
 
@@ -173,7 +238,7 @@ void recorder_save(void)
                (unsigned long)error);
     } else {
         /* 同一磁碟內以新檔替換舊檔；不先刪除舊檔。 */
-        printf("已儲存 %d 筆點擊到 macro.rec（覆寫舊檔）。\n", event_count);
+        printf("已儲存 %d 筆滑鼠事件到 macro.rec（覆寫舊檔）。\n", event_count);
     }
     fflush(stdout);
 }
@@ -213,7 +278,8 @@ void recorder_load(void)
 {
     FILE *file;
     ClickEvent loaded[MAX_EVENTS];
-    int count, i, ch;
+    int count, i, ch, version = 1;
+    int held[2] = {0, 0};
 
     /* 二進位模式保留原始位元組，Windows 的 Ctrl+Z 也不能隱藏尾端資料。 */
     file = fopen("macro.rec", "rb");
@@ -223,22 +289,47 @@ void recorder_load(void)
     }
 
     /* 全部讀到暫存陣列，失敗時保留原本的紀錄。 */
-    if (!read_record_line(file, &count, 1) || count < 0 || count > MAX_EVENTS)
+    if (!read_record_line(file, &count, 1)) goto invalid_file;
+    if (count == FORMAT_DRAG) {
+        version = 2;
+        if (!read_record_line(file, &count, 1)) goto invalid_file;
+    }
+    if (count < 0 || count > MAX_EVENTS)
         goto invalid_file;
 
     for (i = 0; i < count; i++) {
-        int fields[4];
+        int fields[5] = {0};
 
-        if (!read_record_line(file, fields, 4)) goto invalid_file;
+        if (!read_record_line(file, fields, version == 2 ? 5 : 4)) goto invalid_file;
         if (fields[2] != BUTTON_LEFT && fields[2] != BUTTON_RIGHT)
             goto invalid_file;
         if (fields[3] < 0) goto invalid_file;
+        if (fields[4] < EVENT_CLICK || fields[4] > EVENT_UP) goto invalid_file;
+        /* 不接受重複按下、未按先放、懸空移動或檔尾仍按住。 */
+        switch (fields[4]) {
+        case EVENT_CLICK:
+            if (held[0] || held[1]) goto invalid_file;
+            break;
+        case EVENT_DOWN:
+            if (held[fields[2]]) goto invalid_file;
+            held[fields[2]] = 1;
+            break;
+        case EVENT_MOVE:
+            if ((!held[0] && !held[1]) || fields[2] != 0) goto invalid_file;
+            break;
+        case EVENT_UP:
+            if (!held[fields[2]]) goto invalid_file;
+            held[fields[2]] = 0;
+            break;
+        }
 
         loaded[i].x = fields[0];
         loaded[i].y = fields[1];
         loaded[i].button = fields[2];
         loaded[i].delay_ms = fields[3];
+        loaded[i].type = fields[4];
     }
+    if (held[0] || held[1]) goto invalid_file;
 
     /* 宣告筆數以外只允許空白，避免忽略多出的資料。 */
     while ((ch = fgetc(file)) != EOF) {
@@ -252,7 +343,7 @@ void recorder_load(void)
 
     for (i = 0; i < count; i++) events[i] = loaded[i];
     event_count = count;
-    printf("已從 macro.rec 載入 %d 筆點擊。\n", event_count);
+    printf("已從 macro.rec 載入 %d 筆滑鼠事件。\n", event_count);
     fflush(stdout);
     return;
 

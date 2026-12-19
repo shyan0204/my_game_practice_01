@@ -1,22 +1,32 @@
 # 滑鼠自動化小幫手
 
-用 C 語言和 Windows API 寫的小工具，可以自動連點，以及錄製並重播滑鼠點擊，用來減少重複操作。
+用 C 語言和 Windows API 寫的小工具，提供圖形面板、一般／固定位置／標記視窗連點，以及滑鼠點擊和拖曳的錄製、重播與存讀檔。
 
 完全離線，不收集個人資料，也不會錄下鍵盤輸入。
 
 ## 編譯與執行（只支援 Windows）
 
-```
-gcc -Wall -Wextra main.c hotkey.c clicker.c recorder.c -o automouse.exe
+關閉執行中的面板後，雙擊 `start-panel.cmd` 可編譯並啟動；也可在終端機執行：
+
+```powershell
+gcc -Wall -Wextra -Werror panel.c clicker.c recorder.c marker.c -o automouse.exe -municode -mwindows -lcomctl32 -lgdi32
 .\automouse.exe
+```
+
+面板可選固定座標或拖曳標記來定位；固定／標記模式採無限次單擊，以 F6／F8 停止。詳細操作、舊檔相容性與測試紀錄見 [PANEL.md](PANEL.md)。原終端機版本可另編譯：
+
+```powershell
+gcc -Wall -Wextra -Werror main.c hotkey.c clicker.c recorder.c marker.c -o automouse-console.exe -luser32 -lgdi32
 ```
 
 ## 快捷鍵
 
 | 按鍵 | 功能 |
 |---|---|
-| F6 | 開始或停止連點 |
-| F8 | 停止連點；停止後再按一次回主選單 |
+| F6 | 面板閒置時開始選定模式的連點；執行中停止 |
+| F7 | 面板固定／標記模式閒置時倒數重選位置 |
+| F8 | 面板停止連點、錄製、重播或取消捕捉位置 |
+| F9 | 標記拖曳／穿透切換；標記連點中會先停止再恢復拖曳 |
 
 ## 進度與分工
 
@@ -24,7 +34,9 @@ gcc -Wall -Wextra main.c hotkey.c clicker.c recorder.c -o automouse.exe
 |---|---|---|---|
 | main.c、hotkey.c、app.h | 選單、快捷鍵、整合 | （填名字） | 基本版完成 |
 | clicker.c | 連點 | （填名字） | 基本版完成 |
-| recorder.c | 錄製、重播、存檔、讀檔 | 吳冠佑 | 製作中 |
+| recorder.c | 點擊與拖曳錄製、重播、存檔、讀檔 | 吳冠佑 | 基本功能完成，持續測試 |
+| panel.c、start-panel.cmd | 圖形面板、背景執行與模式整合 | 吳冠佑／AI 協助 | 已加入固定與標記模式 |
+| marker.c、marker.h | 可拖曳標記、點擊穿透與位置介面 | 組員提供；面板整合補強 | 已整合 |
 
 ## 使用須知
 
