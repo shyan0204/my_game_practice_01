@@ -288,9 +288,10 @@ int main(void)
         case '6': recorder_load();   break;
         case '7': fixed_click_mode(&s); break;
         case 'q':
-        case 'Q': return 0;
+        case 'Q': marker_shutdown(); return 0;
         default:  printf("沒有這個選項。\n"); break;
         }
     }
+    marker_shutdown();
     return 0;
 }
