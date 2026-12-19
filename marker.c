@@ -18,6 +18,7 @@
 #define MARKER_CLASS "MarkerHelperWindow"
 
 #define WM_MARKER_UPDATE (WM_APP + 1)  /* 通知視窗執行緒重新套用穿透樣式 */
+#define WM_MARKER_MOVE (WM_APP + 2)    /* 通知視窗執行緒把標記移到指定中心座標 */
 
 /* 共享狀態：主執行緒讀、視窗執行緒寫，都是 volatile 的整數，
  * 32 位元的讀寫在 Windows 上是原子的，不會讀到寫一半的值。 */
@@ -25,6 +26,7 @@ static volatile LONG g_x, g_y;        /* 目前中心座標 */
 static volatile LONG g_mode;          /* MARKER_MODE_DRAG / MARKER_MODE_THROUGH */
 static volatile LONG g_ready;         /* 1＝視窗建立完成 */
 static HANDLE g_hwnd_ready;           /* 事件：標記視窗已建立 */
+static HANDLE g_move_done;            /* 事件：標記移動完成（自動重置） */
 static HWND g_hwnd;                   /* 標記視窗（建立後唯讀） */
 
 /* 依目前模式套用／移除「點擊穿透」 */
@@ -88,6 +90,14 @@ static LRESULT CALLBACK marker_wndproc(HWND hwnd, UINT msg,
         /* 模式剛被主執行緒改過，重新套用穿透／拖曳樣式 */
         apply_through(hwnd);
         return 0;
+    case WM_MARKER_MOVE: {
+        /* 主執行緒要求把標記移到 (x, y)：兩個座標打包在 wParam 裡 */
+        int x = (short)((wParam >> 16) & 0xFFFF);
+        int y = (short)(wParam & 0xFFFF);
+        move_to_center(hwnd, x, y);
+        if (g_move_done) SetEvent(g_move_done);
+        return 0;
+    }
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -135,6 +145,7 @@ static DWORD WINAPI marker_thread(LPVOID arg)
     g_x = pt.x;
     g_y = pt.y;
     g_hwnd = hwnd;
+    g_move_done = CreateEvent(NULL, FALSE, FALSE, NULL); /* 自動重置 */
     g_ready = 1;
     SetEvent(g_hwnd_ready);
 
@@ -185,4 +196,16 @@ int marker_pos(int *x, int *y)
     *x = (int)g_x;
     *y = (int)g_y;
     return 1;
+}
+
+int marker_move_to(int x, int y)
+{
+    DWORD wp;
+    if (!marker_ready() || !g_hwnd || !g_move_done) return 0;
+    /* 座標打包：高 16 位元＝x、低 16 位元＝y（以 short 解讀，支援負座標） */
+    wp = ((DWORD)(WORD)(short)x << 16) | (WORD)(short)y;
+    PostMessage(g_hwnd, WM_MARKER_MOVE, (WPARAM)wp, 0);
+    /* 等視窗執行緒移動完成，(marker_pos) 才會立刻讀到新座標，
+       避免主迴圈讀到舊位置又把點擊座標蓋回去 */
+    return WaitForSingleObject(g_move_done, 500) == WAIT_OBJECT_0 ? 1 : 0;
 }

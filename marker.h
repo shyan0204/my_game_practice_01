@@ -11,5 +11,6 @@ int  marker_ready(void);          /* 1＝視窗已建立可用，0＝尚未或�
 int  marker_mode(void);           /* 目前模式（MARKER_MODE_*） */
 void marker_set_through(int on);  /* on!=0 設為穿透，0 設為拖曳 */
 int  marker_pos(int *x, int *y);  /* 取得視窗中心座標；0＝未就緒，1＝成功 */
+int  marker_move_to(int x, int y);/* 把標記移到 (x, y) 中心；1＝成功，0＝失敗／逾時 */
 
 #endif
