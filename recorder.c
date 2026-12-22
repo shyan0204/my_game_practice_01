@@ -128,6 +128,27 @@ static int send_button(int button, int down)
     return SendInput(1, &input, sizeof input) == 1;
 }
 
+/* 以真正的滑鼠移動輸入移到 (x, y)。只用 SetCursorPos 的話，小畫家等讀取
+   實際滑鼠輸入的程式看不到按住時的移動，彎曲的拖曳會變成起點到終點的直線。 */
+static int move_to(int x, int y)
+{
+    INPUT input = {0};
+    int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+    if (width > 1 && height > 1) {
+        input.type = INPUT_MOUSE;
+        input.mi.dx = (LONG)(((LONGLONG)(x - left) * 65535 + (width - 1) / 2) / (width - 1));
+        input.mi.dy = (LONG)(((LONGLONG)(y - top) * 65535 + (height - 1) / 2) / (height - 1));
+        input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        if (SendInput(1, &input, sizeof input) != 1) return 0;
+    }
+    /* 換算可能差 1 像素，再校正到錄製時的精確座標。 */
+    return SetCursorPos(x, y) != 0;
+}
+
 void recorder_play(void)
 {
     int i, seconds;
@@ -155,7 +176,7 @@ void recorder_play(void)
     for (i = 0; i < event_count; i++) {
         /* 先還原時間差，再移動到錄製位置並點擊。 */
         if (wait_ms(events[i].delay_ms)) goto stopped;
-        if (!SetCursorPos(events[i].x, events[i].y)) {
+        if (!move_to(events[i].x, events[i].y)) {
             printf("無法移動滑鼠，已停止重播，共執行 %d 筆。\n", done);
             fflush(stdout);
             goto cleanup;
